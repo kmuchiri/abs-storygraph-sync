@@ -92,8 +92,32 @@
       flex-shrink: 0;
       transition: background 0.3s, box-shadow 0.3s;
     }
-    .dot.ok  { background: var(--green); box-shadow: 0 0 8px var(--green); }
-    .dot.err { background: var(--red); }
+    .dot.ok   { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .dot.warn { background: var(--yellow); box-shadow: 0 0 8px var(--yellow); }
+    .dot.err  { background: var(--red); }
+
+    .alert-banner {
+      display: none;
+      padding: 0.875rem 1rem;
+      border-radius: 10px;
+      font-size: 0.8125rem;
+      line-height: 1.5;
+      border: 1px solid var(--border);
+      background: var(--surface2);
+      color: var(--text);
+    }
+    .alert-banner.show { display: block; }
+    .alert-banner.blocked {
+      border-color: rgba(251, 191, 36, 0.45);
+      background: rgba(251, 191, 36, 0.08);
+      color: #fde68a;
+    }
+    .alert-banner.err {
+      border-color: rgba(248, 113, 113, 0.45);
+      background: rgba(248, 113, 113, 0.08);
+      color: #fecaca;
+    }
+    .alert-banner strong { display: block; margin-bottom: 0.25rem; }
 
     /* ── Layout ── */
     main {
@@ -361,13 +385,18 @@
       text-transform: uppercase;
       flex-shrink: 0;
     }
-    .badge.success { background: #0d2a1f; color: var(--green); }
-    .badge.failed  { background: #2a0d0d; color: var(--red); }
+    .badge.success   { background: #0d2a1f; color: var(--green); }
+    .badge.unchanged { background: #1e293b; color: var(--text-dim); }
+    .badge.failed    { background: #2a0d0d; color: var(--red); }
     .badge.not_found { background: #1a1a0d; color: var(--yellow); }
-    .badge.error   { background: #2a0d0d; color: var(--red); }
+    .badge.blocked   { background: #2a1f0d; color: var(--yellow); }
+    .badge.auth_error,
+    .badge.http_error,
+    .badge.error     { background: #2a0d0d; color: var(--red); }
 
     .result-title { font-weight: 500; flex: 1; }
     .result-pct   { color: var(--text-dim); font-size: 0.72rem; }
+    .result-err   { color: var(--red); font-size: 0.72rem; }
 
     /* ── Toast ── */
     #toast {
@@ -410,13 +439,21 @@
 
 <main>
 
+  <!-- StoryGraph Status Alert -->
+  <div class="alert-banner" id="sg-alert"></div>
+
   <!-- Currently Listening -->
   <div class="card">
     <div class="section-header">
       <h2 id="books-header">Currently Listening</h2>
-      <button class="btn btn-primary" id="sync-btn" onclick="triggerSync()">
-        <span id="sync-label">Sync Now</span>
-      </button>
+      <div style="display:flex;gap:0.5rem;flex-wrap:wrap">
+        <a class="btn btn-ghost" href="/api/export/csv" style="text-decoration:none" title="Download Goodreads/StoryGraph-compatible CSV for manual browser import">
+          Export StoryGraph CSV
+        </a>
+        <button class="btn btn-primary" id="sync-btn" onclick="triggerSync()">
+          <span id="sync-label">Sync Now</span>
+        </button>
+      </div>
     </div>
     <div class="books-grid" id="books-grid">
       <div class="empty-state">Loading…</div>
@@ -473,6 +510,28 @@
         <span class="save-msg" id="save-msg">✓ Saved — changes take effect immediately</span>
       </div>
     </form>
+  </div>
+
+  <!-- Browser Extension -->
+  <div class="card">
+    <div class="section-header">
+      <h2>Browser Extension Auto-Sync</h2>
+    </div>
+    <p class="hint" style="margin-bottom:0.875rem;font-size:0.78rem;color:var(--text-dim)">
+      Because StoryGraph blocks headless server requests with Cloudflare, install the companion Chrome/Edge/Brave extension from the <code>extension/</code> folder to auto-sync using your real browser session.
+    </p>
+    <div class="field">
+      <label>Extension API Token</label>
+      <div style="display:flex;gap:0.5rem;align-items:center">
+        <div class="input-row" style="flex:1">
+          <input type="password" id="ext-token" readonly placeholder="Loading…">
+          <button type="button" class="eye-btn" onclick="toggle('ext-token',this)">👁</button>
+        </div>
+        <button type="button" class="btn btn-ghost" onclick="copyExtToken()">Copy</button>
+        <button type="button" class="btn btn-ghost" onclick="rotateExtToken()">Rotate</button>
+      </div>
+      <span class="hint">Paste this token and your server URL (<code>http://localhost:5465</code>) into the extension popup.</span>
+    </div>
   </div>
 
   {% if is_admin %}
@@ -543,8 +602,8 @@
     try {
       const d = await (await fetch('/api/status')).json();
 
-      setDot('d-abs', 'l-abs', d.abs_ok, 'ABS');
-      setDot('d-sg',  'l-sg',  d.sg_ok,  'StoryGraph');
+      setDot('d-abs', 'l-abs', d.abs_ok ? 'ok' : 'err', 'ABS');
+      updateSgStatusUI(d.sg_status, d.sg_error, d.sg_ok);
       document.getElementById('l-poll').textContent = `Every ${d.poll_interval}s`;
       document.getElementById('books-header').textContent = SCOPE_HEADERS[d.sync_scope] || 'Currently Listening';
 
@@ -579,9 +638,35 @@
     } catch(e) {}
   }
 
-  function setDot(dotId, lblId, ok, label) {
-    document.getElementById(dotId).className = 'dot ' + (ok ? 'ok' : 'err');
+  function setDot(dotId, lblId, state, label) {
+    const cls = state === true ? 'ok' : (state === false ? 'err' : state);
+    document.getElementById(dotId).className = 'dot ' + cls;
     document.getElementById(lblId).textContent = label;
+  }
+
+  function updateSgStatusUI(sgStatus, sgError, sgOk) {
+    const alertEl = document.getElementById('sg-alert');
+    if (sgStatus === 'blocked') {
+      setDot('d-sg', 'l-sg', 'warn', 'StoryGraph (Blocked)');
+      alertEl.className = 'alert-banner blocked show';
+      alertEl.innerHTML = `<strong>StoryGraph is blocking automated requests (Cloudflare challenge)</strong>${esc(sgError || 'HTTP 403 / cf-mitigated: challenge')}. Automated sync cannot run while Cloudflare challenges this server. You can use <b>Export StoryGraph CSV</b> below to import your library directly in your browser on StoryGraph.`;
+    } else if (sgStatus === 'auth_error') {
+      setDot('d-sg', 'l-sg', 'err', 'StoryGraph (Auth Error)');
+      alertEl.className = 'alert-banner err show';
+      alertEl.innerHTML = `<strong>StoryGraph session invalid or expired</strong>${esc(sgError || 'Update _storygraph_session in Settings.')}`;
+    } else if (sgStatus === 'http_error') {
+      setDot('d-sg', 'l-sg', 'err', 'StoryGraph (Error)');
+      alertEl.className = 'alert-banner err show';
+      alertEl.innerHTML = `<strong>StoryGraph request failed</strong>${esc(sgError || 'Unexpected HTTP error.')}`;
+    } else if (sgStatus === 'unconfigured') {
+      setDot('d-sg', 'l-sg', 'err', 'StoryGraph');
+      alertEl.className = 'alert-banner';
+      alertEl.innerHTML = '';
+    } else {
+      setDot('d-sg', 'l-sg', sgOk ? 'ok' : 'err', 'StoryGraph');
+      alertEl.className = 'alert-banner';
+      alertEl.innerHTML = '';
+    }
   }
 
   // ── Sync ─────────────────────────────────────────────────────────────────
@@ -598,12 +683,22 @@
       if (d.error) {
         toast(d.error, 'err');
       } else {
-        toast(`✓ ${d.synced}/${d.total} books synced`);
+        updateSgStatusUI(d.sg_status, d.sg_error, d.sg_status === 'ok');
+        if (d.sg_status === 'blocked') {
+          toast('StoryGraph blocked by Cloudflare challenge', 'err');
+        } else if (d.sg_status === 'auth_error') {
+          toast('StoryGraph session invalid or expired', 'err');
+        } else if (d.sg_status === 'http_error') {
+          toast(d.sg_error || 'StoryGraph HTTP error', 'err');
+        } else {
+          toast(`✓ ${d.synced}/${d.total} books synced`, 'ok');
+        }
         resultEl.style.display = 'flex';
         resultEl.innerHTML = (d.results || []).map(r => `
           <div class="result-row">
-            <span class="badge ${r.status}">${r.status.replace('_',' ')}</span>
+            <span class="badge ${esc(r.status)}">${esc(r.status.replace('_',' '))}</span>
             <span class="result-title">${esc(r.title)}</span>
+            ${r.error ? `<span class="result-err">${esc(r.error)}</span>` : ''}
             ${r.progress_percent != null ? `<span class="result-pct">${r.progress_percent}%</span>` : ''}
           </div>`).join('');
         fetchStatus();
@@ -672,6 +767,41 @@
     const el = document.getElementById(id);
     el.type = el.type === 'password' ? 'text' : 'password';
     btn.textContent = el.type === 'password' ? '👁' : '🙈';
+  }
+
+  // ── Extension Token ───────────────────────────────────────────────────────
+
+  async function loadExtToken() {
+    try {
+      const d = await (await fetch('/api/ext/token')).json();
+      if (d.token) {
+        const el = document.getElementById('ext-token');
+        el.value = d.token;
+        el.classList.add('is-set');
+      }
+    } catch(e) {}
+  }
+
+  async function copyExtToken() {
+    const val = document.getElementById('ext-token').value;
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      toast('✓ Extension token copied');
+    } catch(e) {
+      toast('Copy failed — reveal and copy manually', 'err');
+    }
+  }
+
+  async function rotateExtToken() {
+    const r = await fetch('/api/ext/token/rotate', { method: 'POST' });
+    const d = await r.json();
+    if (r.ok && d.token) {
+      document.getElementById('ext-token').value = d.token;
+      toast('✓ Extension token rotated');
+    } else {
+      toast('Failed to rotate token', 'err');
+    }
   }
 
   // ── Users ─────────────────────────────────────────────────────────────────
@@ -780,6 +910,7 @@
   fetchStatus();
   fetchLogs();
   loadSettings();
+  loadExtToken();
   if (IS_ADMIN) loadUsers();
   startTimer();
 </script>

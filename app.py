@@ -2,10 +2,10 @@
 ABS to StoryGraph Sync Service
 """
 
-from flask import Flask, jsonify, request, render_template, session, redirect, url_for, g
+from flask import Flask, jsonify, request, render_template, session, redirect, url_for, g, Response
 from urllib.parse import urlparse
 from functools import wraps
-import os, re, json, logging, threading, time, uuid
+import csv, io, os, re, json, logging, secrets, threading, time, uuid
 from collections import deque
 from datetime import datetime, timezone
 import requests as req
@@ -16,7 +16,7 @@ from authlib.integrations.flask_client import OAuth
 
 # ── Paths ────────────────────────────────────────────────────────────────────
 
-DATA_DIR = "/app/data"
+DATA_DIR = os.environ.get("DATA_DIR", "/app/data")
 USERS_FILE = f"{DATA_DIR}/users.json"
 CONFIG_DIR = f"{DATA_DIR}/config"
 SYNC_STATE_DIR = f"{DATA_DIR}/sync_state"
@@ -195,7 +195,38 @@ def set_cfg(user_id: str, updates: dict):
         _runtime_config[user_id].update({k: v for k, v in updates.items() if v})
         _save_user_config(user_id, _runtime_config[user_id])
 
-# ── Per-user sync state ──────────────────────────────────────────────────────
+def get_or_create_extension_token(user_id: str) -> str:
+    token = cfg(user_id, "EXTENSION_TOKEN")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        set_cfg(user_id, {"EXTENSION_TOKEN": token})
+    return token
+
+
+def rotate_extension_token(user_id: str) -> str:
+    token = secrets.token_urlsafe(32)
+    set_cfg(user_id, {"EXTENSION_TOKEN": token})
+    return token
+
+
+def get_user_by_extension_token(token: str) -> dict | None:
+    if not token:
+        return None
+    for u in list_users():
+        uid = u["id"]
+        expected = cfg(uid, "EXTENSION_TOKEN")
+        if expected and secrets.compare_digest(expected, token):
+            return u
+    # Fallback: reload config from disk in case token was written externally
+    for u in list_users():
+        uid = u["id"]
+        disk_cfg = _load_user_config(uid)
+        expected = disk_cfg.get("EXTENSION_TOKEN") or ""
+        if expected and secrets.compare_digest(expected, token):
+            with _config_lock:
+                _runtime_config[uid] = disk_cfg
+            return u
+    return None
 # Tracks the last {progress %, StoryGraph status} successfully pushed per book, persisted across restarts.
 
 _synced_state: dict[str, dict] = {}
@@ -244,13 +275,17 @@ def _item_to_book(item: dict, progress: dict) -> dict | None:
     title = metadata.get("title", "").strip()
     if not title:
         return None
+    finished_at = progress.get("finishedAt")
     return {
         "title": title,
         "author": metadata.get("authorName", ""),
+        "isbn": (metadata.get("isbn") or "").strip(),
+        "asin": (metadata.get("asin") or "").strip(),
         "progress_percent": round((progress.get("progress") or 0) * 100, 1),
         "current_minutes": round((progress.get("currentTime") or 0) / 60, 1),
         "duration_minutes": round((media.get("duration") or 0) / 60, 1),
         "is_finished": bool(progress.get("isFinished")),
+        "finished_at": finished_at,
     }
 
 
@@ -317,6 +352,46 @@ _STATUS_LABELS = {
     "read": "read",
 }
 
+_TITLE_NOISE_RE = re.compile(
+    r"\s*\((?:unabridged|abridged|expanded edition|revised(?: and updated)?(?: edition)?|audiobook|audio edition|anniversary edition|special edition)\)",
+    re.IGNORECASE,
+)
+_TITLE_SUFFIX_RE = re.compile(
+    r",?\s+(?:updated and expanded edition|revised and updated edition|expanded edition|unabridged)$",
+    re.IGNORECASE,
+)
+
+
+def _clean_title(title: str) -> str:
+    cleaned = _TITLE_NOISE_RE.sub("", title or "")
+    cleaned = _TITLE_SUFFIX_RE.sub("", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip(" ,:-")
+
+
+def _base_title(title: str) -> str:
+    cleaned = _clean_title(title)
+    for sep in (":", " - ", " — "):
+        if sep in cleaned:
+            head = cleaned.split(sep, 1)[0].strip()
+            if len(head) >= 3:
+                return head
+    return cleaned
+
+
+def _is_cloudflare_challenge(resp) -> bool:
+    cf_mitigated = (resp.headers.get("cf-mitigated") or "").lower()
+    if "challenge" in cf_mitigated:
+        return True
+    if resp.status_code in (403, 503):
+        snippet = (resp.text or "")[:4000]
+        if "Just a moment..." in snippet or "challenges.cloudflare.com" in snippet or "cf-browser-verification" in snippet:
+            return True
+    return False
+
+
+class StoryGraphBlockedError(Exception):
+    """Raised when StoryGraph returns a Cloudflare anti-bot challenge."""
+
 
 class StoryGraphClient:
     def __init__(self, session_cookie: str, remember_token: str = ""):
@@ -347,13 +422,17 @@ class StoryGraphClient:
 
     def _get(self, path):
         resp = self._session.get(f"{STORYGRAPH_BASE}{path}", timeout=15)
+        if _is_cloudflare_challenge(resp):
+            raise StoryGraphBlockedError(
+                f"Blocked by Cloudflare anti-bot challenge (HTTP {resp.status_code} on {path})"
+            )
         self._extract_csrf(resp.text)
         if "_storygraph_session" in resp.cookies:
             self._session.cookies.set("_storygraph_session", resp.cookies["_storygraph_session"], domain="app.thestorygraph.com")
         return resp
 
     def _post(self, path, data):
-        return self._session.post(
+        resp = self._session.post(
             f"{STORYGRAPH_BASE}{path}", data=data,
             headers={
                 "X-CSRF-Token": self._last_csrf,
@@ -363,15 +442,32 @@ class StoryGraphClient:
             },
             allow_redirects=False, timeout=15,
         )
+        if _is_cloudflare_challenge(resp):
+            raise StoryGraphBlockedError(
+                f"Blocked by Cloudflare anti-bot challenge (HTTP {resp.status_code} on POST {path})"
+            )
+        return resp
 
-    def check_auth(self) -> bool:
-        resp = self._get("/")
-        return "sign_in" not in resp.url
+    def check_auth(self) -> tuple[str, str]:
+        """Returns (status, detail) where status is one of:
+        'ok', 'blocked', 'auth_error', 'http_error'."""
+        try:
+            resp = self._get("/")
+        except StoryGraphBlockedError as e:
+            return "blocked", str(e)
+        if resp.status_code != 200:
+            return "http_error", f"StoryGraph returned HTTP {resp.status_code} on /"
+        if "sign_in" in resp.url:
+            return "auth_error", "StoryGraph session expired or invalid — update STORYGRAPH_SESSION"
+        if not self._last_csrf:
+            return "auth_error", "StoryGraph did not return a valid signed-in session (missing CSRF token)"
+        return "ok", ""
 
-    def search_book(self, title, author) -> str | None:
-        query = req.utils.quote(f"{title} {author}".strip())
+    def _search_once(self, term: str) -> str | None:
+        query = req.utils.quote(term.strip())
         resp = self._get(f"/browse?search_term={query}")
         if resp.status_code != 200:
+            logger.warning("StoryGraph search HTTP %s for '%s'", resp.status_code, term)
             return None
         soup = BeautifulSoup(resp.text, "html.parser")
         link = soup.find("a", class_="book-title-link")
@@ -382,8 +478,35 @@ class StoryGraphClient:
         if link:
             m = re.search(r"/books/([^/?]+)", link.get("href", ""))
             if m:
-                logger.info("Found '%s' -> id=%s", title, m.group(1))
                 return m.group(1)
+        return None
+
+    def search_book(self, title: str, author: str, isbn: str = "") -> str | None:
+        clean = _clean_title(title)
+        base = _base_title(title)
+        author = (author or "").strip()
+
+        candidates: list[str] = []
+        if isbn:
+            candidates.append(isbn.strip())
+        if clean:
+            candidates.append(f"{clean} {author}".strip())
+        if base and base != clean:
+            candidates.append(f"{base} {author}".strip())
+        if base and author:
+            candidates.append(base)
+        if title.strip() and title.strip() != clean:
+            candidates.append(f"{title.strip()} {author}".strip())
+
+        seen = set()
+        for term in candidates:
+            if not term or term in seen:
+                continue
+            seen.add(term)
+            book_id = self._search_once(term)
+            if book_id:
+                logger.info("Found '%s' (query='%s') -> id=%s", title, term, book_id)
+                return book_id
         logger.warning("No StoryGraph result for '%s'", title)
         return None
 
@@ -452,6 +575,28 @@ _status_cache: dict[str, dict] = {}
 _status_cache_lock = threading.Lock()
 STATUS_CACHE_TTL = 60  # seconds
 
+_sg_status: dict[str, dict] = {}
+_sg_status_lock = threading.Lock()
+
+
+def _set_sg_status(user_id: str, status: str, detail: str = ""):
+    with _sg_status_lock:
+        _sg_status[user_id] = {
+            "status": status,
+            "detail": detail,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+
+def _get_sg_status(user_id: str) -> dict:
+    with _sg_status_lock:
+        info = _sg_status.get(user_id)
+    if info:
+        return dict(info)
+    if cfg(user_id, "STORYGRAPH_SESSION"):
+        return {"status": "configured", "detail": "", "checked_at": None}
+    return {"status": "unconfigured", "detail": "StoryGraph session cookie not set", "checked_at": None}
+
 
 def get_cached_books(user_id: str, scope: str) -> tuple[list[dict], bool]:
     with _status_cache_lock:
@@ -479,12 +624,14 @@ def do_sync(user_id: str, books: list[dict]) -> list[dict]:
     user = get_user(user_id)
     label = (user or {}).get("username") or (user or {}).get("display_name") or user_id
     client = StoryGraphClient(cfg(user_id, "STORYGRAPH_SESSION"), cfg(user_id, "STORYGRAPH_REMEMBER_TOKEN"))
-    if not client.check_auth():
-        logger.error("[%s] StoryGraph session invalid — update STORYGRAPH_SESSION", label)
-        return [{"title": b["title"], "status": "auth_error"} for b in books]
+    auth_status, auth_detail = client.check_auth()
+    _set_sg_status(user_id, auth_status, auth_detail)
+    if auth_status != "ok":
+        logger.error("[%s] StoryGraph check failed (%s): %s", label, auth_status, auth_detail)
+        return [{"title": b["title"], "status": auth_status, "error": auth_detail} for b in books]
     synced = _get_synced(user_id)
     results = []
-    for book in books:
+    for idx, book in enumerate(books):
         try:
             pct = book["progress_percent"]
             status = _target_status(book)
@@ -494,25 +641,14 @@ def do_sync(user_id: str, books: list[dict]) -> list[dict]:
                 results.append({"title": book["title"], "status": "unchanged", "progress_percent": pct})
                 continue
 
-            book_id = client.search_book(book["title"], book["author"])
+            book_id = (prev or {}).get("book_id") or client.search_book(
+                book["title"], book["author"], book.get("isbn", "")
+            )
             if not book_id:
                 results.append({"title": book["title"], "status": "not_found"})
                 continue
             ok, already_matched, status_html = client.ensure_status(book_id, status)
             target_pct = 100 if status == "read" else pct
-            # Skip the progress POST when StoryGraph already agrees with us. "read" is
-            # always 100% by definition, so an already-matched read status is always
-            # safe to skip (this was the original fix for finished-book duplicates).
-            # For "currently reading" we can't assume that — the status label matching
-            # doesn't tell us the percentage matches too — so we additionally parse the
-            # progress StoryGraph has on file and only skip if it's already within
-            # rounding distance of what we'd post. Without this, a book that already
-            # matched (e.g. every "currently reading" book on a fresh install, before
-            # this tool has any local sync-state for it) still got a progress POST on
-            # every single poll, creating a spurious "started" entry and a duplicate
-            # progress update in the StoryGraph journal even though nothing about the
-            # book had actually changed. If we can't parse the current percentage at
-            # all, we conservatively still post — no worse than the old behavior.
             current_pct = client._parse_current_progress(status_html or "") if already_matched else None
             skip_progress = status == "to-read" or (
                 already_matched
@@ -521,7 +657,7 @@ def do_sync(user_id: str, books: list[dict]) -> list[dict]:
             if not skip_progress:
                 ok = client.update_progress(book_id, target_pct, html=status_html)
             if ok:
-                synced[book["title"]] = {"pct": pct, "status": status}
+                synced[book["title"]] = {"pct": pct, "status": status, "book_id": book_id}
                 _save_sync_state(user_id, synced)
             results.append({
                 "title": book["title"],
@@ -529,10 +665,26 @@ def do_sync(user_id: str, books: list[dict]) -> list[dict]:
                 "progress_percent": pct,
                 "current_minutes": book["current_minutes"],
             })
+        except StoryGraphBlockedError as e:
+            detail = str(e)
+            _set_sg_status(user_id, "blocked", detail)
+            logger.error("[%s] StoryGraph blocked during sync on '%s': %s", label, book["title"], detail)
+            for remaining in books[idx:]:
+                results.append({"title": remaining["title"], "status": "blocked", "error": detail})
+            break
         except Exception as e:
             logger.error("[%s] Error syncing '%s': %s", label, book["title"], e)
             results.append({"title": book["title"], "status": "error", "error": str(e)})
     return results
+
+
+def _record_synced_minutes(user_id: str, books: list[dict], results: list[dict]):
+    by_title = {b["title"]: b["current_minutes"] for b in books}
+    with _last_synced_lock:
+        last = _last_synced.setdefault(user_id, {})
+        for r in results:
+            if r.get("status") in ("success", "unchanged") and r["title"] in by_title:
+                last[r["title"]] = by_title[r["title"]]
 
 
 def _poll_user(user: dict):
@@ -554,9 +706,7 @@ def _poll_user(user: dict):
                     to_sync.append(b)
         if to_sync:
             results = do_sync(user_id, to_sync)
-            with _last_synced_lock:
-                for b in to_sync:
-                    _last_synced[user_id][b["title"]] = b["current_minutes"]
+            _record_synced_minutes(user_id, to_sync, results)
             synced = sum(1 for r in results if r["status"] == "success")
             logger.info("[%s] Auto-sync: %d/%d synced", label, synced, len(to_sync))
     except Exception as e:
@@ -613,6 +763,13 @@ def load_user():
     g.user = None
     if request.endpoint == "static":
         return
+    if request.path.startswith("/api/ext/"):
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header[7:].strip()
+            g.user = get_user_by_extension_token(token)
+            if g.user is not None:
+                return
     user_id = session.get("user_id")
     if user_id:
         g.user = get_user(user_id)
@@ -625,6 +782,8 @@ def load_user():
     if request.endpoint in PUBLIC_ENDPOINTS:
         return
     if g.user is None:
+        if request.path.startswith("/api/"):
+            return jsonify({"error": "Unauthorized"}), 401
         return redirect(url_for("login"))
 
 
@@ -709,9 +868,13 @@ def api_status():
         books, abs_ok = get_cached_books(user_id, scope)
     with _last_synced_lock:
         last = dict(_last_synced.get(user_id, {}))
+    sg_info = _get_sg_status(user_id)
+    sg_ok = sg_info["status"] in ("ok", "configured")
     return jsonify({
         "abs_ok": abs_ok,
-        "sg_ok": bool(cfg(user_id, "STORYGRAPH_SESSION")),
+        "sg_ok": sg_ok,
+        "sg_status": sg_info["status"],
+        "sg_error": sg_info["detail"],
         "auto_sync": True,
         "poll_interval": POLL_INTERVAL,
         "sync_threshold": SYNC_THRESHOLD,
@@ -733,15 +896,190 @@ def api_sync():
         if not books:
             return jsonify({"message": "No books found", "synced": 0, "total": 0, "results": []})
         results = do_sync(user_id, books)
-        with _last_synced_lock:
-            last = _last_synced.setdefault(user_id, {})
-            for b in books:
-                last[b["title"]] = b["current_minutes"]
+        _record_synced_minutes(user_id, books, results)
         synced = sum(1 for r in results if r["status"] == "success")
-        return jsonify({"message": "Sync complete", "synced": synced, "total": len(books), "results": results})
+        sg_info = _get_sg_status(user_id)
+        payload = {
+            "message": "Sync complete",
+            "synced": synced,
+            "total": len(books),
+            "results": results,
+            "sg_status": sg_info["status"],
+            "sg_error": sg_info["detail"],
+        }
+        return jsonify(payload)
     except Exception as e:
         logger.error("Sync failed: %s", e)
         return jsonify({"error": str(e)}), 500
+
+
+def _build_storygraph_csv(books: list[dict]) -> str:
+    """Build a Goodreads/StoryGraph-compatible CSV for manual import on StoryGraph."""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "Title",
+        "Author",
+        "ISBN",
+        "ISBN13",
+        "Exclusive Shelf",
+        "Bookshelves",
+        "My Rating",
+        "Date Read",
+        "Date Added",
+        "Private Notes",
+    ])
+    today = datetime.now(timezone.utc).strftime("%Y/%m/%d")
+    for b in books:
+        shelf = _target_status(b)
+        raw_isbn = re.sub(r"[^0-9Xx]", "", b.get("isbn") or "")
+        isbn10 = raw_isbn if len(raw_isbn) == 10 else ""
+        isbn13 = raw_isbn if len(raw_isbn) == 13 else ""
+        date_read = ""
+        if b.get("is_finished") and b.get("finished_at"):
+            try:
+                ts = float(b["finished_at"])
+                if ts > 1e12:
+                    ts /= 1000.0
+                date_read = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y/%m/%d")
+            except (TypeError, ValueError, OSError):
+                date_read = ""
+        notes = ""
+        if shelf == "currently-reading" and b.get("progress_percent"):
+            notes = f"Audiobookshelf progress: {b['progress_percent']}%"
+        writer.writerow([
+            _clean_title(b["title"]) or b["title"],
+            b.get("author", ""),
+            isbn10,
+            isbn13,
+            shelf,
+            shelf,
+            "",
+            date_read,
+            today,
+            notes,
+        ])
+    return buf.getvalue()
+
+
+@app.route("/api/export/csv")
+def api_export_csv():
+    user_id = g.user["id"]
+    if not cfg(user_id, "ABS_URL") or not cfg(user_id, "ABS_TOKEN"):
+        return jsonify({"error": "ABS_URL and ABS_TOKEN must be configured first"}), 400
+    scope = cfg(user_id, "SYNC_SCOPE", "in_progress")
+    try:
+        books = get_abs_books(user_id, scope)
+    except Exception as e:
+        logger.error("CSV export failed: %s", e)
+        return jsonify({"error": str(e)}), 500
+    csv_text = _build_storygraph_csv(books)
+    filename = f"storygraph-import-{datetime.now(timezone.utc).strftime('%Y%m%d')}.csv"
+    return Response(
+        csv_text,
+        mimetype="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.route("/api/ext/token", methods=["GET"])
+def api_ext_token():
+    return jsonify({"token": get_or_create_extension_token(g.user["id"])})
+
+
+@app.route("/api/ext/token/rotate", methods=["POST"])
+def api_ext_token_rotate():
+    token = rotate_extension_token(g.user["id"])
+    logger.info("[%s] Extension API token rotated", g.user.get("username") or g.user.get("display_name") or g.user["id"])
+    return jsonify({"token": token})
+
+
+@app.route("/api/ext/pending", methods=["GET"])
+def api_ext_pending():
+    user_id = g.user["id"]
+    if not cfg(user_id, "ABS_URL") or not cfg(user_id, "ABS_TOKEN"):
+        return jsonify({"error": "ABS_URL and ABS_TOKEN must be configured first"}), 400
+    scope = cfg(user_id, "SYNC_SCOPE", "in_progress")
+    force = request.args.get("force") in ("1", "true", "yes")
+    try:
+        books = get_abs_books(user_id, scope)
+    except Exception as e:
+        logger.error("Extension pending fetch failed: %s", e)
+        return jsonify({"error": str(e)}), 500
+
+    with _status_cache_lock:
+        _status_cache[user_id] = {"books": books, "abs_ok": True, "ts": time.time()}
+
+    synced = _get_synced(user_id)
+    pending = []
+    for b in books:
+        pct = b["progress_percent"]
+        status = _target_status(b)
+        prev = synced.get(b["title"])
+        if not force and prev is not None and prev.get("status") == status and abs(pct - prev.get("pct", -1)) < 0.5:
+            continue
+        pending.append({
+            "title": b["title"],
+            "clean_title": _clean_title(b["title"]),
+            "base_title": _base_title(b["title"]),
+            "author": b["author"],
+            "isbn": b.get("isbn", ""),
+            "target_status": status,
+            "progress_percent": pct,
+            "current_minutes": b["current_minutes"],
+            "is_finished": b["is_finished"],
+            "book_id": (prev or {}).get("book_id"),
+        })
+    return jsonify({
+        "scope": scope,
+        "total_books": len(books),
+        "pending": pending,
+    })
+
+
+@app.route("/api/ext/report", methods=["POST"])
+def api_ext_report():
+    user_id = g.user["id"]
+    label = g.user.get("username") or g.user.get("display_name") or user_id
+    data = request.json or {}
+    results = data.get("results") or []
+    sg_status = data.get("sg_status")
+    sg_error = data.get("sg_error") or ""
+    if sg_status in ("ok", "blocked", "auth_error", "http_error"):
+        _set_sg_status(user_id, sg_status, sg_error)
+
+    synced = _get_synced(user_id)
+    changed = False
+    books_for_minutes = []
+    for r in results:
+        title = r.get("title")
+        if not title:
+            continue
+        if r.get("current_minutes") is not None:
+            books_for_minutes.append({"title": title, "current_minutes": r["current_minutes"]})
+        if r.get("status") == "success":
+            entry = {
+                "pct": r.get("progress_percent", 0),
+                "status": r.get("target_status") or _target_status({
+                    "is_finished": r.get("target_status") == "read",
+                    "progress_percent": r.get("progress_percent", 0),
+                }),
+            }
+            if r.get("book_id"):
+                entry["book_id"] = r["book_id"]
+            synced[title] = entry
+            changed = True
+    if changed:
+        _save_sync_state(user_id, synced)
+    if books_for_minutes:
+        _record_synced_minutes(user_id, books_for_minutes, results)
+
+    ok_count = sum(1 for r in results if r.get("status") == "success")
+    if sg_status in ("blocked", "auth_error", "http_error"):
+        logger.warning("[%s] Extension sync stopped (%s): %s", label, sg_status, sg_error)
+    elif results:
+        logger.info("[%s] Extension sync: %d/%d synced", label, ok_count, len(results))
+    return jsonify({"ok": True, "synced": ok_count, "total": len(results)})
 
 
 @app.route("/api/logs")
@@ -764,6 +1102,8 @@ def api_settings():
     if data.get("SYNC_SCOPE") and data["SYNC_SCOPE"] not in SYNC_SCOPES:
         return jsonify({"error": "Invalid SYNC_SCOPE"}), 400
     set_cfg(user_id, {k: v for k, v in data.items() if k in allowed})
+    if any(k in data and data[k] for k in ("STORYGRAPH_SESSION", "STORYGRAPH_REMEMBER_TOKEN")):
+        _set_sg_status(user_id, "configured", "")
     logger.info("[%s] Settings updated via UI", g.user.get("username") or g.user.get("display_name") or user_id)
     return jsonify({"ok": True})
 
