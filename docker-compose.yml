@@ -1,6 +1,6 @@
 services:
   abs-storygraph-sync:
-    image: ghcr.io/dukko/abs-storygraph-sync:latest
+    build: .
     restart: unless-stopped
     network_mode: host
     volumes:
