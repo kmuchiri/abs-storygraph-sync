@@ -3,9 +3,11 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
   <title>ABS → StoryGraph</title>
   <style>
     :root {
+      color-scheme: light dark;
       --bg:        #0d0d14;
       --surface:   #13131c;
       --surface2:  #1a1a26;
@@ -18,7 +20,58 @@
       --text:      #e2e8f0;
       --text-dim:  #94a3b8;
       --text-muted:#4b5563;
+      --set-border:#2d4a3e;
+      --set-bg:    #0f1f1a;
+      --log-bg:    #080810;
+      --alert-warn-bg: rgba(251, 191, 36, 0.08);
+      --alert-warn-border: rgba(251, 191, 36, 0.45);
+      --alert-warn-text: #fde68a;
+      --alert-err-bg: rgba(248, 113, 113, 0.08);
+      --alert-err-border: rgba(248, 113, 113, 0.45);
+      --alert-err-text: #fecaca;
+      --badge-ok-bg: #0d2a1f;
+      --badge-ok-text: #34d399;
+      --badge-neutral-bg: #1e293b;
+      --badge-neutral-text: #94a3b8;
+      --badge-warn-bg: #2a1f0d;
+      --badge-warn-text: #fbbf24;
+      --badge-err-bg: #2a0d0d;
+      --badge-err-text: #f87171;
       --radius:    14px;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg:        #f5f5f9;
+        --surface:   #ffffff;
+        --surface2:  #f1f5f9;
+        --border:    #e2e8f0;
+        --accent:    #7c3aed;
+        --accent2:   #6d28d9;
+        --green:     #059669;
+        --red:       #dc2626;
+        --yellow:    #d97706;
+        --text:      #0f172a;
+        --text-dim:  #475569;
+        --text-muted:#64748b;
+        --set-border:#a7f3d0;
+        --set-bg:    #ecfdf5;
+        --log-bg:    #f8fafc;
+        --alert-warn-bg: #fffbeb;
+        --alert-warn-border: #fcd34d;
+        --alert-warn-text: #92400e;
+        --alert-err-bg: #fef2f2;
+        --alert-err-border: #fca5a5;
+        --alert-err-text: #991b1b;
+        --badge-ok-bg: #d1fae5;
+        --badge-ok-text: #065f46;
+        --badge-neutral-bg: #e2e8f0;
+        --badge-neutral-text: #475569;
+        --badge-warn-bg: #fef3c7;
+        --badge-warn-text: #92400e;
+        --badge-err-bg: #fee2e2;
+        --badge-err-text: #991b1b;
+      }
     }
 
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -108,14 +161,14 @@
     }
     .alert-banner.show { display: block; }
     .alert-banner.blocked {
-      border-color: rgba(251, 191, 36, 0.45);
-      background: rgba(251, 191, 36, 0.08);
-      color: #fde68a;
+      border-color: var(--alert-warn-border);
+      background: var(--alert-warn-bg);
+      color: var(--alert-warn-text);
     }
     .alert-banner.err {
-      border-color: rgba(248, 113, 113, 0.45);
-      background: rgba(248, 113, 113, 0.08);
-      color: #fecaca;
+      border-color: var(--alert-err-border);
+      background: var(--alert-err-bg);
+      color: var(--alert-err-text);
     }
     .alert-banner strong { display: block; margin-bottom: 0.25rem; }
 
@@ -280,7 +333,7 @@
       outline: none;
     }
     input:focus { border-color: var(--accent); }
-    input.is-set { border-color: #2d4a3e; background: #0f1f1a; }
+    input.is-set { border-color: var(--set-border); background: var(--set-bg); }
 
     .eye-btn {
       position: absolute;
@@ -327,7 +380,7 @@
     }
 
     .log-box {
-      background: #080810;
+      background: var(--log-bg);
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 0.875rem 1rem;
@@ -342,7 +395,7 @@
     .log-line { display: flex; gap: 0.75rem; min-width: 0; }
     .log-time { color: var(--text-muted); flex-shrink: 0; }
     .log-lvl  { flex-shrink: 0; width: 4.5ch; }
-    .log-lvl.INFO    { color: #4b5563; }
+    .log-lvl.INFO    { color: var(--text-muted); }
     .log-lvl.WARNING { color: var(--yellow); }
     .log-lvl.ERROR   { color: var(--red); }
     .log-msg  { color: var(--text-dim); word-break: break-all; min-width: 0; }
@@ -385,14 +438,14 @@
       text-transform: uppercase;
       flex-shrink: 0;
     }
-    .badge.success   { background: #0d2a1f; color: var(--green); }
-    .badge.unchanged { background: #1e293b; color: var(--text-dim); }
-    .badge.failed    { background: #2a0d0d; color: var(--red); }
-    .badge.not_found { background: #1a1a0d; color: var(--yellow); }
-    .badge.blocked   { background: #2a1f0d; color: var(--yellow); }
+    .badge.success   { background: var(--badge-ok-bg); color: var(--badge-ok-text); }
+    .badge.unchanged { background: var(--badge-neutral-bg); color: var(--badge-neutral-text); }
+    .badge.failed    { background: var(--badge-err-bg); color: var(--badge-err-text); }
+    .badge.not_found { background: var(--badge-warn-bg); color: var(--badge-warn-text); }
+    .badge.blocked   { background: var(--badge-warn-bg); color: var(--badge-warn-text); }
     .badge.auth_error,
     .badge.http_error,
-    .badge.error     { background: #2a0d0d; color: var(--red); }
+    .badge.error     { background: var(--badge-err-bg); color: var(--badge-err-text); }
 
     .result-title { font-weight: 500; flex: 1; }
     .result-pct   { color: var(--text-dim); font-size: 0.72rem; }
