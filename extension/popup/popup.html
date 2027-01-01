@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>ABS → StoryGraph Sync</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <div class="logo">
+      <span class="logo-dot" id="status-dot"></span>
+      <span>ABS → StoryGraph</span>
+    </div>
+    <button type="button" class="btn btn-ghost btn-sm" id="open-sg-btn">Open StoryGraph</button>
+  </header>
+
+  <main>
+    <div class="banner" id="status-banner"></div>
+
+    <section class="actions">
+      <button type="button" class="btn btn-primary" id="sync-btn">Sync Now</button>
+      <span class="meta" id="last-run-time">Never synced</span>
+    </section>
+
+    <section class="results" id="results-section" hidden>
+      <h2>Latest Results</h2>
+      <div class="results-list" id="results-list"></div>
+    </section>
+
+    <section class="card">
+      <h2>Settings</h2>
+      <form id="settings-form">
+        <div class="field">
+          <label for="server-url">Sync Server URL</label>
+          <input type="url" id="server-url" placeholder="http://localhost:5465" required>
+        </div>
+        <div class="field">
+          <label for="api-token">Extension API Token</label>
+          <input type="password" id="api-token" placeholder="Paste token from web UI" required>
+        </div>
+        <div class="row">
+          <label class="checkbox-label">
+            <input type="checkbox" id="auto-sync" checked>
+            Auto-sync every
+          </label>
+          <input type="number" id="interval-min" min="5" max="1440" value="15" class="num-input">
+          <span class="unit">min</span>
+        </div>
+        <div class="form-footer">
+          <button type="submit" class="btn btn-ghost">Save Settings</button>
+          <span class="save-msg" id="save-msg"></span>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>
